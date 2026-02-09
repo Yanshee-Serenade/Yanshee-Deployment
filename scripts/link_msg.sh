@@ -1,0 +1,1 @@
+ln -s /opt/yanshee/lib/python2.7/dist-packages/ubt_msgs/ ~/catkin_ws/devel/lib/python2.7/dist-packages/ubt_msgs

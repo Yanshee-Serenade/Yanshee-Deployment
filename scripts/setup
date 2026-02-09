@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# generated from catkin/cmake/templates/setup.bash.in
+
+CATKIN_SHELL=bash
+
+# source setup.sh from same directory as this file
+_CATKIN_SETUP_DIR=$(builtin cd "`dirname "${BASH_SOURCE[0]}"`" > /dev/null && pwd)
+. "$_CATKIN_SETUP_DIR/setup.sh"
+pi@raspberrypi:~ $ sudo cat /opt/yanshee/setup
+#!/bin/bash
+
+function unmount_noobsfs() {
+  count=1
+  while [ $count -lt 3 ] 
+  do
+	  umount $MOUNT_NOOBSFS
+	  if [ $? -eq 0 ] 
+	  then
+		  echo "$0#########count=$count ##############umount $?"
+		  break
+	  else
+		  echo "$0#########count=$count ##############umount $?"
+		  sleep 2
+		  let count=count+1
+	  fi
+  done
+  if [ $count -ge 3 ];then
+	  echo "$0 umount fail /dev/mmcblk0p1"
+  else
+	  sleep 1
+	  rm -rf $MOUNT_NOOBSFS
+  fi
+}
+
+function restore_wifi()
+{
+    local MOUNT_NOOBSFS=/mnt/noobsfs
+    sudo mkdir -p $MOUNT_NOOBSFS
+    sudo mount /dev/mmcblk0p1 $MOUNT_NOOBSFS
+    if [ -f $MOUNT_NOOBSFS/backup/wpa_supplicant.conf ]; then
+        sudo cp -af $MOUNT_NOOBSFS/backup/wpa_supplicant.conf /etc/wpa_supplicant/
+        sudo wpa_cli -i wlan0 reconfigure
+        sudo rm -f $MOUNT_NOOBSFS/backup/wpa_supplicant.conf
+    fi
+    unmount_noobsfs
+}
+
+restore_wifi &
+
+export MY_LANGUAGE=`env | grep LANGUAGE | awk -F '=' '{print $2}'`
+
+export LANG=C.UTF-8
+export LANGUAGE=C.UTF-8
+export LC_ALL=C.UTF-8
+
+bt_spp_config="/opt/yanshee/lib/sysconfig/etc/dbus-org.bluez.service"
+
+if [ -s "$bt_spp_config" ]; then
+ chmod 777 /var/run/sdp
+ rm -f "$bt_spp_config"
+fi
+
+source /opt/ros/kinetic/setup.bash
+source ./setup.bash
+
+# Save the ros log files. ubtedu-rso-$CURTIME.tar will be managed by logrotate
+PROCESS=`ps aux | grep rosout | grep -v grep | awk {'print $2'}`
+if [ ${#PROCESS} -eq 0 ];then
+    ROSLOGDIR="/root/.ros/log/"
+    pushd $ROSLOGDIR
+    for OLDLOG in `ls $ROSLOGDIR`
+    do
+        if [ "$OLDLOG" != "latest" ]
+        then
+            tar -rvf /root/.ros/ubtedu-ros.tar $OLDLOG
+        fi
+    done
+    popd
+
+    if [ -f `which rosclean` ]
+    then
+            rosclean purge -y
+    fi
+fi
+
+# ================= 新增部分开始 =================
+
+# 等待网络和tailscale稳定
+wait_for_network() {
+    echo "等待网络连接..."
+    for i in {1..30}; do
+        if ping -c 1 -W 1 8.8.8.8 > /dev/null 2>&1; then
+            echo "网络连接正常"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "警告: 网络连接超时"
+    return 1
+}
+
+wait_for_tailscale() {
+    echo "等待Tailscale启动..."
+    for i in {1..30}; do
+        if tailscale status --json 2>/dev/null | grep -q '"BackendState": "Running"'; then
+            echo "Tailscale已启动"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "警告: Tailscale启动超时"
+    return 1
+}
+
+# 检查是否能连接到远程master
+check_remote_master() {
+    local remote_host="orbslam3"
+    local ros_port="11311"
+    
+    echo "尝试连接远程ROS Master: ${remote_host}:${ros_port}"
+    
+    # 方法1: 使用nc检查端口
+    if command -v nc >/dev/null 2>&1; then
+        if nc -z -w 2 "${remote_host}" "${ros_port}" 2>/dev/null; then
+            echo "成功连接到远程ROS Master"
+            return 0
+        fi
+    fi
+    
+    # 方法2: 使用ping和简单端口检查
+    if ping -c 2 -W 2 "${remote_host}" > /dev/null 2>&1; then
+        echo "可以ping通${remote_host}，尝试直接连接..."
+        # 尝试建立TCP连接
+        timeout 2 bash -c "cat < /dev/null > /dev/tcp/${remote_host}/${ros_port}" 2>/dev/null
+        if [ $? -eq 0 ]; then
+            echo "成功连接到远程ROS Master"
+            return 0
+        fi
+    fi
+    
+    echo "无法连接到远程ROS Master"
+    return 1
+}
+
+# 等待网络和tailscale
+wait_for_network
+wait_for_tailscale
+
+# 主逻辑：尝试连接远程master，失败则使用本地master
+if check_remote_master; then
+    echo "使用远程ROS Master: orbslam3"
+    export ROS_MASTER_URI="http://orbslam3:11311"
+    export ROS_HOSTNAME="raspberrypi"
+else
+    echo "使用本地ROS Master"
+    export ROS_MASTER_URI="http://localhost:11311"
+    export ROS_IP=$(hostname -I | awk '{print $1}')
+fi
+
+echo "ROS_MASTER_URI=${ROS_MASTER_URI}"
+echo "ROS_IP=${ROS_IP}"
+
+# 增加摄像机节点
+pkill -9 -f "python /home/pi/scripts/hardware_compressor.py"
+python /home/pi/scripts/hardware_compressor.py &
+
+# ================= 新增部分结束 =================
+
+sleep 30 && systemctl start dm_deviceapp.service && sleep 10 && systemctl start dm_devmanagementapp.service &
+
+/opt/yanshee/lib/sysconfig/change_resource.sh &
+
+path=/opt/yanshee/lib/sysconfig/sysconfig.conf
+lan=$(sed -n "4p" $path | awk '{print $2}')
+ko=2
+es=4
+if [ "$lan" == "$ko" ]
+then
+    echo "language is equal to ko."
+    roslaunch yanshee_launch yanshee_uvs.launch
+elif [ "$lan" == "$es" ]
+then
+    echo "language is equal to es."
+    roslaunch yanshee_launch yanshee_uvs.launch
+else
+    echo "language is equal to zh or en or it."
+    roslaunch yanshee_launch yanshee.launch
+fi
